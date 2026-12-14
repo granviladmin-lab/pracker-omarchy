@@ -10,9 +10,11 @@ Gantt, wireframe, attachments, voice and AI stay in the web app ("Full app").
 
 ## Install or update
 
-    ./install.sh
+    omarchy plugin add https://github.com/granviladmin-lab/pracker-omarchy.git --enable
 
-Then open Pracker, choose **Connect…**, and confirm the private data repository. It uses the GitHub sign-in from `gh`; no token is stored by the plugin.
+Or, from a clone, run `./install.sh`.
+
+Then open Pracker, choose **Connect…**, and enter a private GitHub repository of your own to hold the board (an empty one is fine). It uses the GitHub sign-in from `gh`; no token is stored by the plugin.
 
 ## Remove
 
@@ -29,3 +31,7 @@ Local data stays in `~/.local/share/pracker/`.
     PRACKER_WEB=../project-tracker/index.html python3 tests/test_engine.py
 
 The tests use a fake GitHub on localhost and never touch the real board.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

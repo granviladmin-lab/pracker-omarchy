@@ -112,7 +112,7 @@ BorderSurface {
     closeEditor()
   }
   function closeEditor() { draft = null; armed = ""; takeFocus() }
-  function openSettings() { fRepo.text = view.repo || "granviladmin-lab/project-tracker-data"; fMe.text = view.me || ""; settingsOpen = true }
+  function openSettings() { fRepo.text = view.repo || ""; fMe.text = view.me || ""; settingsOpen = true }
   function closeSettings() { settingsOpen = false; takeFocus() }
 
   Timer { id: messageTimer; interval: 6000; onTriggered: root.message = "" }
