@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "granviladmin.pracker",
+  "name": "Pracker",
+  "version": "0.1.0",
+  "author": "granviladmin",
+  "license": "MIT",
+  "description": "Your Pracker project board in the Omarchy bar, synced with the web and Android apps.",
+  "kinds": ["panel", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": { "panel": "Pracker.qml", "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Pracker",
+    "description": "Open tasks and immediate alerts",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

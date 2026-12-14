@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Pracker engine: board storage, edits and GitHub sync for the Omarchy plugin.
+
+  pracker-engine view               rebuild view.json from the saved board
+  pracker-engine op                 read one JSON edit from stdin and apply it
+  pracker-engine sync               merge with GitHub
+  pracker-engine connect OWNER/REPO connect to a private data repository
+  pracker-engine disconnect         stop syncing, keep the local copy
+
+The board format and merge rules match the Pracker web and Android apps:
+newest `updated` wins per task, deletions are timestamped tombstones.
+"""
+import base64, copy, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time
+import datetime as dt
+import urllib.error, urllib.request
+from contextlib import contextmanager
+
+DATA = os.environ.get("PRACKER_DIR") or os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "pracker")
+LIVE_API = "https://api.github.com"
+API = os.environ.get("PRACKER_API", LIVE_API).rstrip("/")
+COLS = ["start", "doing", "done"]
+NAMES = {"start": "Start", "doing": "Doing", "done": "Done"}
+TOMB_DAYS = 90
+UNDO_MAX = 40
+
+
+class Fail(Exception):
+    pass
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def uid():
+    n, s = int.from_bytes(os.urandom(8), "big"), ""
+    while len(s) < 8:
+        n, r = divmod(n, 36)
+        s += "0123456789abcdefghijklmnopqrstuvwxyz"[r]
+    return s
+
+
+def num(v):
+    try:
+        f = float(v or 0)
+        return 0 if f != f or f in (float("inf"), float("-inf")) else int(f) if f == int(f) else f
+    except (TypeError, ValueError):
+        return 0
+
+
+def date(v):
+    return v if isinstance(v, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v) else ""
+
+
+def text(v, limit=None):
+    s = v if isinstance(v, str) else "" if v is None else str(v)
+    return s[:limit] if limit else s
+
+
+# ---------- model ----------
+def norm(t, tid):
+    """Fill in defaults. Fields this version does not know are kept."""
+    o = dict(t) if isinstance(t, dict) else {}
+    items = [i for i in o.get("items") or [] if isinstance(i, dict)] if isinstance(o.get("items"), list) else []
+    o.update(
+        id=tid, updated=num(o.get("updated")), created=num(o.get("created")),
+        start=date(o.get("start")), due=date(o.get("due")),
+        project=text(o.get("project")) or "p1", title=text(o.get("title")) or "Untitled",
+        col=o.get("col") if o.get("col") in COLS else "start", order=num(o.get("order")),
+        owner=text(o.get("owner")), auto=o.get("auto") is not False,
+        urgent=bool(o.get("urgent")), ex=bool(o.get("ex")), notes=text(o.get("notes")),
+        files=o.get("files") if isinstance(o.get("files"), list) else [],
+        items=[{**i, "id": text(i.get("id")) or uid(), "text": text(i.get("text")),
+                "done": bool(i.get("done"))} for i in items])
+    return o
+
+
+def norm_p(p, pid):
+    o = dict(p) if isinstance(p, dict) else {}
+    o.update(id=pid, name=text(o.get("name")) or "Untitled project", order=num(o.get("order")),
+             updated=num(o.get("updated")), desc=text(o.get("desc")),
+             start=date(o.get("start")), end=date(o.get("end")))
+    return o
+
+
+def pct(t):
+    n = len(t["items"])
+    if n:
+        return int(sum(i["done"] for i in t["items"]) / n * 100 + 0.5)
+    return 100 if t["col"] == "done" else 0
+
+
+def is_done(t):
+    return t["col"] == "done" or pct(t) == 100
+
+
+class Board:
+    def __init__(self, raw=None):
+        raw = raw if isinstance(raw, dict) else {}
+        d = lambda k: raw.get(k) if isinstance(raw.get(k), dict) else {}
+        self.tasks = {k: norm(v, k) for k, v in d("tasks").items()}
+        self.projects = {k: norm_p(v, k) for k, v in d("projects").items()}
+        self.deleted = {k: num(v) for k, v in d("deleted").items()}
+
+    def raw(self):
+        return {"v": 1, "projects": self.projects, "tasks": self.tasks, "deleted": self.deleted}
+
+    def empty(self):
+        return not (self.tasks or self.projects or self.deleted)
+
+    def project_list(self):
+        out = [dict(p) for p in self.projects.values()]
+        for pid in sorted({t["project"] for t in self.tasks.values()} - set(self.projects)):
+            out.append({**norm_p({}, pid), "order": 999})
+        return sorted(out, key=lambda p: (p["order"], p["name"].lower()))
+
+    def column(self, project, col):
+        return sorted((t for t in self.tasks.values() if t["project"] == project and t["col"] == col),
+                      key=lambda t: t["order"])
+
+    def next_order(self, project, col):
+        return max([0] + [t["order"] for t in self.column(project, col)]) + 1
+
+    def to_col(self, t, col):
+        moved = t["col"] != col
+        t["order"] = self.next_order(t["project"], col)
+        t["col"] = col
+        if col == "done" and moved:
+            for i in t["items"]:
+                i["done"] = True
+
+    def auto_move(self, t):
+        if not t["auto"] or not t["items"]:
+            return
+        p = pct(t)
+        col = "done" if p == 100 else "doing" if p > 0 else "start"
+        if col != t["col"]:
+            t["order"] = self.next_order(t["project"], col)
+            t["col"] = col
+
+    def merge(self, raw):
+        """Merge a remote board. On a tie the remote copy wins, so two clients
+        that keep different extra fields can never push back and forth."""
+        r = Board(raw)
+        for k, ts in r.deleted.items():
+            if ts > self.deleted.get(k, -1):
+                self.deleted[k] = ts
+
+        def pick(local, remote):
+            out = {}
+            for k in {**local, **remote}:
+                a, b = local.get(k), remote.get(k)
+                w = b if a is None or (b is not None and b["updated"] >= a["updated"]) else a
+                if not (k in self.deleted and self.deleted[k] >= w["updated"]):
+                    out[k] = w
+            return out
+        self.tasks = pick(self.tasks, r.tasks)
+        self.projects = pick(self.projects, r.projects)
+        old = now_ms() - TOMB_DAYS * 86400000
+        self.deleted = {k: v for k, v in self.deleted.items() if v >= old}
+
+
+# ---------- files ----------
+def path(name):
+    return os.path.join(DATA, name)
+
+
+def load(name, default):
+    try:
+        with open(path(name), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except ValueError:
+        # Keep a damaged file for recovery instead of silently replacing it.
+        os.replace(path(name), path(f"{name}.damaged-{int(time.time())}"))
+        return default
+
+
+def save(name, value):
+    fd, tmp = tempfile.mkstemp(dir=DATA, prefix=".tmp-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path(name))
+
+
+@contextmanager
+def locked(name="state", wait=True):
+    with open(path(f".{name}.lock"), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise Fail("already syncing")
+        yield
+
+
+def mine(t, me):
+    o, m = t["owner"].strip().lower(), (me or "").strip().lower()
+    if not o:
+        return False
+    if o == "me":
+        return True
+    if not m:
+        return False
+    ow, mw = o.split(), m.split()
+    return (o == m or m in re.split(r"\s*[,&/]\s*|\s+and\s+", o)
+            or (ow[0] == mw[0] and (len(ow) == 1 or len(mw) == 1)))
+
+
+def write_view(board, cfg):
+    today = dt.date.today().isoformat()
+    me = cfg.get("me", "")
+    plist = board.project_list()
+    cur = cfg.get("current")
+    if cur not in [p["id"] for p in plist]:
+        cur = plist[0]["id"] if plist else ""
+
+    def row(t):
+        p = pct(t)
+        return {**{k: t[k] for k in ("id", "title", "col", "owner", "due", "start", "notes", "auto", "items", "project")},
+                "pct": p, "urgent": t["urgent"] and not is_done(t), "urgentFlag": t["urgent"],
+                "late": bool(t["due"] and t["due"] < today and p < 100), "files": len(t["files"])}
+    projects = []
+    for p in plist:
+        ts = [t for t in board.tasks.values() if t["project"] == p["id"]]
+        projects.append({"id": p["id"], "name": p["name"], "total": len(ts), "done": sum(is_done(t) for t in ts),
+                         "pct": int(sum(map(pct, ts)) / len(ts) + 0.5) if ts else 0,
+                         "urgent": sum(t["urgent"] and not is_done(t) for t in ts)})
+    open_tasks = [t for t in board.tasks.values() if not is_done(t)]
+    urgent = [t for t in open_tasks if t["urgent"]]
+    # As in the web app: alert on your own tasks, or on all of them until a name is set.
+    alerts = [t for t in urgent if mine(t, me)] or (urgent if not me else [])
+    names = {p["id"]: p["name"] for p in plist}
+    undo = load("undo.json", [])
+    save("view.json", {
+        "current": cur, "me": me, "repo": cfg.get("repo", ""), "connected": bool(cfg.get("connected")),
+        "sync": cfg.get("sync", {}), "undo": undo[-1]["label"] if undo else "",
+        "projects": projects, "open": len(open_tasks),
+        "late": sum(bool(t["due"] and t["due"] < today) for t in open_tasks),
+        "alerts": [{"id": t["id"], "project": t["project"], "title": t["title"],
+                    "projectName": names.get(t["project"], "")} for t in alerts],
+        "tasks": {c: [row(t) for t in board.column(cur, c)] for c in COLS}})
+
+
+# ---------- edits ----------
+def apply_op(board, cfg, op):
+    """Apply one edit. Returns (label, touched keys); touched is empty for settings."""
+    kind = op.get("op")
+    touched = []
+
+    def task():
+        t = board.tasks.get(op.get("id"))
+        if not t:
+            raise Fail("That task no longer exists")
+        touched.append(("tasks", t["id"]))
+        return t
+
+    def project_id():
+        pid = op.get("id")
+        if pid not in [p["id"] for p in board.project_list()]:
+            raise Fail("That project no longer exists")
+        touched.append(("projects", pid))
+        return pid
+
+    if kind == "select":
+        cfg["current"] = text(op.get("id"))
+        return "", []
+    if kind == "me":
+        cfg["me"] = text(op.get("name")).strip()[:40]
+        return "", []
+    if kind == "add_task":
+        title, pid = text(op.get("title")).strip()[:120], op.get("project")
+        col = op.get("col") if op.get("col") in COLS else "start"
+        if not title:
+            raise Fail("Type a task name first")
+        if pid not in [p["id"] for p in board.project_list()]:
+            raise Fail("Create a project first")
+        tid = uid()
+        board.tasks[tid] = norm({"project": pid, "title": title, "col": col,
+                                 "order": board.next_order(pid, col), "created": now_ms()}, tid)
+        return "add task", [("tasks", tid)]
+    if kind == "move":
+        t = task()
+        if op.get("to") not in COLS:
+            raise Fail("Unknown column")
+        board.to_col(t, op["to"])
+        return "move", touched
+    if kind == "toggle":
+        t = task()
+        item = next((i for i in t["items"] if i["id"] == op.get("item")), None)
+        if not item:
+            raise Fail("That step no longer exists")
+        item["done"] = bool(op.get("done"))
+        board.auto_move(t)
+        return "checklist tick", touched
+    if kind == "urgent":
+        task()["urgent"] = bool(op.get("on"))
+        return "immediate flag", touched
+    if kind == "edit":
+        t = task()
+        title = text(op.get("title")).strip()[:120]
+        if not title:
+            raise Fail("A task needs a name")
+        for k in ("due", "start"):
+            v = text(op.get(k)).strip()
+            if v:
+                try:
+                    dt.date.fromisoformat(date(v))
+                except ValueError:
+                    raise Fail("Write dates as YYYY-MM-DD")
+            t[k] = v
+        t.update(title=title, owner=text(op.get("owner")).strip()[:40], notes=text(op.get("notes")).strip(),
+                 urgent=bool(op.get("urgent")), auto=op.get("auto") is not False)
+        old = {i["id"]: i for i in t["items"]}
+        t["items"] = [{**old.get(i.get("id"), {}), "id": i.get("id") or uid(), "text": text(i.get("text")).strip()[:200],
+                       "done": bool(i.get("done"))}
+                      for i in op.get("items") or [] if text(i.get("text")).strip()]
+        board.auto_move(t)
+        return "edit task", touched
+    if kind == "del_task":
+        del board.tasks[task()["id"]]
+        return "delete task", touched
+    if kind in ("add_project", "rename_project"):
+        name = text(op.get("name")).strip()[:60]
+        if not name:
+            raise Fail("Type a project name first")
+        if kind == "rename_project":
+            pid = project_id()
+        else:
+            pid = uid()
+            touched.append(("projects", pid))
+            cfg["current"] = pid
+        p = board.projects.get(pid) or norm_p({"order": max([0] + [q["order"] for q in board.projects.values()]) + 1}, pid)
+        board.projects[pid] = {**p, "name": name}
+        return "rename project" if kind == "rename_project" else "new project", touched
+    if kind == "del_project":
+        pid = project_id()
+        for tid in [k for k, t in board.tasks.items() if t["project"] == pid]:
+            del board.tasks[tid]
+            touched.append(("tasks", tid))
+        board.projects.pop(pid, None)
+        return "delete project", touched
+    raise Fail("Unknown edit")
+
+
+def stamp(board, touched, ts):
+    for coll, key in touched:
+        items = getattr(board, coll)
+        if key in items:
+            # Always newer than the copy being replaced, even if its clock ran ahead.
+            items[key]["updated"] = max(ts, num(items[key].get("updated")) + 1, num(board.deleted.get(key)) + 1)
+            board.deleted.pop(key, None)
+        else:
+            board.deleted[key] = ts
+
+
+def run_op(op):
+    with locked():
+        board, cfg, undo = Board(load("board.json", {})), load("config.json", {}), load("undo.json", [])
+        if op.get("op") == "undo":
+            if not undo:
+                raise Fail("Nothing to undo")
+            last = undo.pop()
+            keys = []
+            for coll, key, prev in last["prev"]:
+                items = getattr(board, coll)
+                live = items.get(key)
+                if prev is None:
+                    items.pop(key, None)
+                else:
+                    items[key] = {**prev, "updated": max(prev["updated"], live["updated"] if live else 0)}
+                keys.append((coll, key))
+            stamp(board, keys, now_ms())
+            if last.get("current"):
+                cfg["current"] = last["current"]
+        else:
+            before, current = copy.deepcopy(board), cfg.get("current")
+            label, touched = apply_op(board, cfg, op)
+            if touched:
+                old_ts = [getattr(before, c).get(k, {}).get("updated", 0) for c, k in touched]
+                stamp(board, touched, max([now_ms()] + [num(x) + 1 for x in old_ts]))
+                undo.append({"label": label, "current": current,
+                             "prev": [[c, k, getattr(before, c).get(k)] for c, k in touched]})
+                undo = undo[-UNDO_MAX:]
+        save("board.json", board.raw())
+        save("config.json", cfg)
+        save("undo.json", undo)
+        write_view(board, cfg)
+
+
+# ---------- GitHub ----------
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # never carry the token to another address
+
+
+def token():
+    if API != LIVE_API:
+        return os.environ.get("PRACKER_TOKEN", "test")  # never send the real token to a test server
+    home = os.path.expanduser("~")
+    gh = shutil.which("gh") or next((p for p in (f"{home}/.local/share/mise/shims/gh", "/usr/bin/gh")
+                                     if os.access(p, os.X_OK)), None)
+    if not gh:
+        raise Fail("the GitHub command line tool (gh) is not installed")
+    try:
+        r = subprocess.run([gh, "auth", "token", "--hostname", "github.com"],
+                           capture_output=True, text=True, timeout=15, cwd=home)
+    except subprocess.TimeoutExpired:
+        raise Fail("GitHub sign-in did not answer (is the keyring locked?)")
+    if r.returncode or not r.stdout.strip():
+        raise Fail("not signed in to GitHub; run: gh auth login")
+    return r.stdout.strip()
+
+
+class GitHub:
+    def __init__(self, repo):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo or "") or ".." in repo:
+            raise Fail("Enter the repository as owner/name")
+        self.base, self.token = f"{API}/repos/{repo}", token()
+        self.opener = urllib.request.build_opener(NoRedirect)
+
+    def call(self, sub="", method="GET", body=None, raw=False):
+        req = urllib.request.Request(self.base + sub, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None)
+        req.add_header("Authorization", "Bearer " + self.token)
+        req.add_header("Accept", "application/vnd.github.raw" if raw else "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", "pracker")
+        req.add_header("Cache-Control", "no-cache")
+        try:
+            with self.opener.open(req, timeout=20) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+        except (urllib.error.URLError, OSError):
+            raise Fail("offline; changes are saved here and will sync later")
+
+    @staticmethod
+    def fail(status):
+        raise Fail({401: "GitHub refused the sign-in; run: gh auth login",
+                    403: "GitHub refused access or the rate limit was reached",
+                    404: "data repository not found, or this account cannot see it"}
+                   .get(status, f"GitHub error {status}"))
+
+    def check_private(self):
+        status, body = self.call()
+        if status != 200:
+            self.fail(status)
+        info = json.loads(body)
+        if info.get("private") is not True:
+            raise Fail("that repository is public, so anyone could read your board; choose a private one")
+        if (info.get("permissions") or {}).get("push") is False:
+            raise Fail("this account can read the repository but not write to it")
+
+    def pull(self):
+        status, body = self.call("/contents/board.json")
+        if status == 404:
+            return None, None
+        if status != 200:
+            self.fail(status)
+        meta = json.loads(body)
+        if meta.get("encoding") == "base64" and meta.get("content"):
+            body = base64.b64decode(meta["content"])
+        else:  # over 1 MB, GitHub only sends the content raw
+            status, body = self.call("/contents/board.json", raw=True)
+            if status != 200:
+                self.fail(status)
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise Fail("the board on GitHub is not readable, so nothing was changed")
+        return meta["sha"], data
+
+    def push(self, raw, sha):
+        blob = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode()
+        body = {"message": "Update board", "content": base64.b64encode(blob).decode()}
+        if sha:
+            body["sha"] = sha
+        return self.call("/contents/board.json", "PUT", body)[0]
+
+
+def set_sync(state, msg=""):
+    with locked():
+        cfg = load("config.json", {})
+        cfg["sync"] = {"s": state, "t": now_ms(), "msg": msg}
+        save("config.json", cfg)
+        write_view(Board(load("board.json", {})), cfg)
+
+
+def run_sync():
+    with locked("sync", wait=False):
+        cfg = load("config.json", {})
+        if not cfg.get("connected"):
+            return
+        try:
+            hub = GitHub(cfg.get("repo"))
+            hub.check_private()
+            for attempt in range(5):
+                sha, remote = hub.pull()
+                with locked():
+                    board = Board(load("board.json", {}))
+                    if remote is not None:
+                        board.merge(remote)
+                    save("board.json", board.raw())
+                    out = copy.deepcopy(board.raw())
+                if out == remote or (remote is None and board.empty()):
+                    break
+                status = hub.push(out, sha)
+                if status in (200, 201):
+                    break
+                if status not in (409, 422) or attempt == 4:
+                    hub.fail(status)
+                time.sleep(0.3 * (attempt + 1))
+            set_sync("ok")
+        except Fail as e:
+            set_sync("err", str(e))
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError):
+            set_sync("err", "the board on GitHub is not readable, so nothing was changed")
+            raise Fail("unreadable board on GitHub")
+
+
+def main(argv):
+    os.umask(0o077)
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    cmd = argv[0] if argv else ""
+    if cmd == "view":
+        with locked():
+            write_view(Board(load("board.json", {})), load("config.json", {}))
+    elif cmd == "op":
+        try:
+            op = json.loads(sys.stdin.readline())
+        except ValueError:
+            raise Fail("Unreadable edit")
+        run_op(op)
+    elif cmd == "sync":
+        run_sync()
+    elif cmd == "connect" and len(argv) == 2:
+        repo = re.sub(r"^https://github\.com/|(\.git)?/*$", "", argv[1].strip())
+        GitHub(repo).check_private()
+        with locked():
+            cfg = load("config.json", {})
+            cfg.update(repo=repo, connected=True)
+            save("config.json", cfg)
+        run_sync()
+    elif cmd == "disconnect":
+        with locked():
+            cfg = load("config.json", {})
+            cfg.update(connected=False, sync={})
+            save("config.json", cfg)
+            write_view(Board(load("board.json", {})), cfg)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
