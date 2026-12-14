@@ -10,7 +10,7 @@
 The board format and merge rules match the Pracker web and Android apps:
 newest `updated` wins per task, deletions are timestamped tombstones.
 """
-import base64, copy, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time
+import base64, copy, fcntl, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 import datetime as dt
 import urllib.error, urllib.request
 from contextlib import contextmanager
@@ -23,6 +23,8 @@ COLS = ["start", "doing", "done"]
 NAMES = {"start": "Start", "doing": "Doing", "done": "Done"}
 TOMB_DAYS = 90
 UNDO_MAX = 40
+MAX_BYTES = 32 * 1024 * 1024  # largest response or edit accepted
+DEADLINE = int(os.environ.get("PRACKER_DEADLINE", "90"))  # seconds any one run may take
 
 
 class Fail(Exception):
@@ -432,9 +434,12 @@ class GitHub:
         req.add_header("Cache-Control", "no-cache")
         try:
             with self.opener.open(req, timeout=20) as r:
-                return r.status, r.read()
+                body = r.read(MAX_BYTES + 1)
+                if len(body) > MAX_BYTES:
+                    raise Fail("the board on GitHub is too large to load")
+                return r.status, body
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            return e.code, e.read(MAX_BYTES)
         except (urllib.error.URLError, OSError):
             raise Fail("offline; changes are saved here and will sync later")
 
@@ -522,7 +527,13 @@ def run_sync():
             raise Fail("unreadable board on GitHub")
 
 
+def timed_out(*_):
+    raise Fail("took too long, so it was stopped; it will be tried again")
+
+
 def main(argv):
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(DEADLINE)
     os.umask(0o077)
     os.makedirs(DATA, mode=0o700, exist_ok=True)
     cmd = argv[0] if argv else ""
@@ -531,7 +542,7 @@ def main(argv):
             write_view(Board(load("board.json", {})), load("config.json", {}))
     elif cmd == "op":
         try:
-            op = json.loads(sys.stdin.readline())
+            op = json.loads(sys.stdin.readline(MAX_BYTES))
         except ValueError:
             raise Fail("Unreadable edit")
         run_op(op)

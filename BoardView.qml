@@ -421,7 +421,10 @@ BorderSurface {
           required property var modelData
           required property int index
           readonly property var list: root.tasks[modelData.key] || []
+          property bool follow: false   // show the task just added at the bottom
           function focusAdd() { addTask.forceActiveFocus() }
+          onListChanged: if (follow) { follow = false; Qt.callLater(showEnd) }
+          function showEnd() { scroller.contentY = Math.max(0, cards.implicitHeight - scroller.height) }
           width: (parent.width - parent.spacing * 2) / 3
           height: parent.height
           color: root.wash
@@ -575,6 +578,7 @@ BorderSurface {
             placeholderText: "+ Add task"
             maximumLength: 120
             onAccepted: if (text.trim()) {
+              column.follow = true
               root.edit({ op: "add_task", project: root.current, title: text, col: column.modelData.key })
               text = ""
             }

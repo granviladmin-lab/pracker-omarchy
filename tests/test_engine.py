@@ -15,7 +15,7 @@ loader.exec_module(engine)
 
 
 class Hub(BaseHTTPRequestHandler):
-    board, rev, puts, private, race, auth = None, 0, 0, True, None, set()
+    board, rev, puts, private, race, auth, delay = None, 0, 0, True, None, set(), 0
 
     def log_message(self, *a): pass
 
@@ -25,6 +25,7 @@ class Hub(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Hub.auth.add(self.headers["Authorization"])
+        time.sleep(Hub.delay)
         if self.path == "/repos/o/r":
             return self.reply(200, {"private": Hub.private, "permissions": {"push": True}})
         if self.path != "/repos/o/r/contents/board.json" or Hub.board is None:
@@ -187,6 +188,38 @@ class Tests(unittest.TestCase):
     def test_unknown_fields_survive(self):
         s = seed(); s["tasks"]["t2"]["later"] = {"x": 1}; Hub.board = json.dumps(s).encode()
         a = Device(); a.op(op="move", id="t2", to="done"); a.sync(); self.assertEqual(self.remote["tasks"]["t2"]["later"], {"x": 1})
+
+    def test_slow_server_is_stopped(self):
+        a = Device(); a.op(op="add_task", project="p", title="Kept"); Hub.delay = 5; os.environ["PRACKER_DEADLINE"] = "1"
+        try:
+            start = time.time(); self.assertIn("too long", a.sync(ok=False).stderr); self.assertLess(time.time() - start, 3)
+        finally:
+            Hub.delay = 0; del os.environ["PRACKER_DEADLINE"]
+        self.assertEqual(a.view["sync"]["s"], "err"); a.sync(); self.assertIn("Kept", [t["title"] for t in self.remote["tasks"].values()])
+
+    def test_damaged_local_files_are_kept(self):
+        a = Device()
+        for n in ("board.json", "config.json", "undo.json"):
+            with open(os.path.join(a.dir, n), "w") as f: f.write('{"v":1,"tas')
+        a.run("view"); self.assertEqual(len([n for n in os.listdir(a.dir) if ".damaged-" in n]), 3)
+        a.run("connect", "o/r"); self.assertEqual(set(a.board["tasks"]), {"t1", "t2"}); self.assertEqual(Hub.puts, 0)
+
+    def test_malformed_tasks(self):
+        s = seed(); s["tasks"].update(x1=None, x2={"items": [None, 3, {}], "order": "z", "due": 5, "files": {}, "updated": "9"}, x3=[1]); Hub.board = json.dumps(s).encode()
+        a = Device(); self.assertEqual(a.view["sync"]["s"], "ok"); a.op(op="move", id="x2", to="done"); a.sync()
+
+    def test_many_edits_at_once(self):
+        a = Device()
+        ts = [threading.Thread(target=a.op, kwargs=dict(op="add_task", project="p", title=f"T{i}")) for i in range(20)]
+        ts.append(threading.Thread(target=a.sync))
+        [t.start() for t in ts]; [t.join() for t in ts]; a.sync()
+        self.assertEqual(len(self.remote["tasks"]), 22); self.assertEqual(len({t["order"] for t in a.board["tasks"].values()}), 22)
+
+    def test_large_board(self):
+        s = seed(); t = s["tasks"]["t1"]
+        for i in range(3000): s["tasks"][f"b{i}"] = dict(t, id=f"b{i}", order=i, notes="n" * 300)
+        Hub.board = json.dumps(s).encode(); a = Device(); start = time.time(); a.op(op="move", id="b5", to="done")
+        took = time.time() - start; print(f"\n  3,000 tasks: one edit took {took:.2f}s"); self.assertLess(took, 3)
 
     def test_private_files_and_fake_token(self):
         a = Device()

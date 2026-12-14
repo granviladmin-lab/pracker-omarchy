@@ -30,7 +30,9 @@ Local data stays in `~/.local/share/pracker/`.
 
     PRACKER_WEB=../project-tracker/index.html python3 tests/test_engine.py
 
-The tests use a fake GitHub on localhost and never touch the real board.
+    tests/ui/run.py
+
+The first tests the engine, the second clicks and types through the real interface offscreen. Both use a fake GitHub on localhost and never touch the real board.
 
 ## License
 
