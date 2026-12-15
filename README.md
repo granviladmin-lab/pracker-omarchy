@@ -4,7 +4,8 @@ Your Pracker board in the Omarchy bar. It shares one board with the web and Andr
 
 - **Bar:** shows how many tasks are open and turns orange when an Immediate task needs you. Left click opens the board, right click opens the web app.
 - **Board:** projects, the Start / Doing / Done columns, checklists, Immediate flags, editing and undo.
-- **Keys:** `N` new task, `U` undo, Up / Down change project, `Ctrl+S` save the open task, `Esc` back or close.
+- **Search:** one box finds projects, tasks, notes, checklist steps, owners and file names across every project; choosing a result opens that task.
+- **Keys:** `/` or `Ctrl+F` search (Up / Down and Enter pick a result), `N` new task, `U` undo, Up / Down change project, `Ctrl+S` save the open task, `Esc` back or close.
 
 Gantt, wireframe, attachments, voice and AI stay in the web app ("Full app").
 

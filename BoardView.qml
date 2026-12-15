@@ -28,6 +28,10 @@ BorderSurface {
   property var draft: null           // task open in the editor
   property bool settingsOpen: false
   property bool renaming: false
+  property var searchIndex: ({ projects: [], tasks: [] })   // every project and task, for the search box
+  property string searchJson: ""
+  property var hits: []
+  property int hit: 0
 
   readonly property string current: String(view.current || "")
   readonly property var project: {
@@ -66,6 +70,8 @@ BorderSurface {
     alerts = v.alerts || []
     if (p !== projectsJson) { projectsJson = p; projects = v.projects }
     if (t !== tasksJson) { tasksJson = t; tasks = v.tasks }
+    var si = JSON.stringify(v.search || {})
+    if (si !== searchJson) { searchJson = si; searchIndex = v.search || { projects: [], tasks: [] }; if (searchField.text.trim()) runSearch() }
     loaded = true
   }
   function finished(kind, error) {
@@ -111,6 +117,74 @@ BorderSurface {
            notes: fNotes.text, urgent: fUrgent.on, auto: fAuto.on, items: items })
     closeEditor()
   }
+  // ---------- search ----------
+  function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;") }
+  function hl(s, ts) {
+    s = String(s || "")
+    var lo = s.toLowerCase(), r = []
+    ts.forEach(function(w) { for (var i = lo.indexOf(w); i > -1; i = lo.indexOf(w, i + w.length)) r.push([i, i + w.length]) })
+    if (!r.length) return esc(s)
+    r.sort(function(a, b) { return a[0] - b[0] })
+    var m = [r[0].slice()]
+    for (var k = 1; k < r.length; k++) { var l = m[m.length - 1]; if (r[k][0] <= l[1]) l[1] = Math.max(l[1], r[k][1]); else m.push(r[k].slice()) }
+    var o = "", p = 0
+    m.forEach(function(x) { o += esc(s.slice(p, x[0])) + "<b><font color=\"" + Commons.Color.accent + "\">" + esc(s.slice(x[0], x[1])) + "</font></b>"; p = x[1] })
+    return o + esc(s.slice(p))
+  }
+  function snip(s, ts) {
+    s = String(s).replace(/\s+/g, " ").trim()
+    var lo = s.toLowerCase(), i = 1e9
+    ts.forEach(function(w) { var k = lo.indexOf(w); if (k > -1 && k < i) i = k })
+    if (i === 1e9) i = 0
+    var a = Math.max(0, i - 30), b = Math.min(s.length, a + 90)
+    return (a > 0 ? "…" : "") + hl(s.slice(a, b), ts) + (b < s.length ? "…" : "")
+  }
+  function runSearch() {
+    var ts = searchField.text.toLowerCase().split(/\s+/).filter(Boolean)
+    if (!ts.length) { hits = []; return }
+    var has = function(v, w) { return String(v || "").toLowerCase().indexOf(w) > -1 }
+    var P = [], T = []
+    ;(searchIndex.projects || []).forEach(function(p) {
+      if (!ts.every(function(w) { return has(p.name, w) || has(p.desc, w) })) return
+      var nameHits = ts.filter(function(w) { return has(p.name, w) }).length
+      P.push({ kind: "project", id: p.id, project: p.id, score: nameHits * 20 + (p.id === root.current ? 5 : 0),
+               title: hl(p.name, ts), meta: "Project", why: nameHits < ts.length && p.desc ? "<i>Description:</i> " + snip(p.desc, ts) : "" })
+    })
+    ;(searchIndex.tasks || []).forEach(function(t) {
+      var f = [["Title", t.title], ["Owner", t.owner], ["Notes", t.notes]]
+      ;(t.items || []).forEach(function(i) { f.push([i.done ? "Done step" : "Step", i.text]) })
+      ;(t.fileNames || []).forEach(function(n) { f.push(["File", n]) })
+      var inTask = function(w) { return f.some(function(x) { return has(x[1], w) }) }
+      // Words may also match the project name, but at least one must match the task itself.
+      if (!ts.every(function(w) { return inTask(w) || has(t.projectName, w) }) || !ts.some(inTask)) return
+      var score = ts.filter(function(w) { return has(t.title, w) }).length * 20 + (String(t.title).toLowerCase().indexOf(ts[0]) === 0 ? 15 : 0)
+        + (t.project === root.current ? 5 : 0) - (t.col === "done" ? 4 : 0)
+      var why = []
+      for (var k = 1; k < f.length; k++) if (f[k][1] && ts.some(function(w) { return has(f[k][1], w) })) {
+        score += f[k][0] === "Owner" ? 8 : f[k][0] === "Notes" ? 6 : 4
+        if (why.length < 2) why.push("<i>" + f[k][0] + ":</i> " + snip(f[k][1], ts))
+      }
+      T.push({ kind: "task", id: t.id, project: t.project, task: t, score: score, title: hl(t.title, ts),
+               meta: [t.projectName, { start: "Start", doing: "Doing", done: "Done" }[t.col], t.due ? "due " + shortDate(t.due) : ""].filter(Boolean).join("  ·  "),
+               done: t.col === "done", why: why.join("   ·   ") })
+    })
+    var by = function(a, b) { return b.score - a.score }
+    P.sort(by); T.sort(by)
+    var all = P.concat(T.slice(0, 60))
+    all.forEach(function(h, i) { h.first = i === 0 || all[i - 1].kind !== h.kind; h.count = h.kind === "task" ? T.length : P.length })
+    hits = all
+    hit = 0
+  }
+  function openSearch() { if (draft || settingsOpen) return; searchField.forceActiveFocus(); searchField.selectAll() }
+  function choose(h) {
+    if (!h) return
+    searchField.text = ""
+    hits = []
+    takeFocus()
+    if (h.project !== root.current) edit({ op: "select", id: h.project })
+    if (h.kind === "task") openEditor(h.task)
+  }
+
   function closeEditor() { draft = null; armed = ""; takeFocus() }
   function openSettings() { fRepo.text = view.repo || ""; fMe.text = view.me || ""; settingsOpen = true }
   function closeSettings() { settingsOpen = false; takeFocus() }
@@ -186,10 +260,13 @@ BorderSurface {
       else if (!keys.activeFocus) takeFocus()
       else dismissed()
       event.accepted = true
+    } else if (event.key === Qt.Key_F && (event.modifiers & Qt.ControlModifier) && !draft && !settingsOpen) {
+      openSearch(); event.accepted = true
     } else if (draft && event.key === Qt.Key_S && (event.modifiers & Qt.ControlModifier)) {
       saveEditor(); event.accepted = true
     } else if (keys.activeFocus && !draft && !settingsOpen) {
-      if (event.key === Qt.Key_N) { var c = columnRepeater.itemAt(0); if (c) c.focusAdd(); event.accepted = true }
+      if (event.key === Qt.Key_Slash) { openSearch(); event.accepted = true }
+      else if (event.key === Qt.Key_N) { var c = columnRepeater.itemAt(0); if (c) c.focusAdd(); event.accepted = true }
       else if (event.key === Qt.Key_U) { if (view.undo) edit({ op: "undo" }); event.accepted = true }
       else if ((event.key === Qt.Key_Up || event.key === Qt.Key_Down) && projects.length) {
         var i = projects.findIndex(function(p) { return p.id === root.current })
@@ -215,8 +292,27 @@ BorderSurface {
       font.pixelSize: Style.font.heading
       font.bold: true
     }
+    TextField {
+      id: searchField
+      anchors { left: brand.right; leftMargin: root.pad; verticalCenter: parent.verticalCenter }
+      width: Math.max(Style.space(180), Math.min(Style.space(340), header.width - brand.width - actions.width - root.pad * 4))
+      placeholderText: "Search tasks, notes, steps…  ( / )"
+      maximumLength: 120
+      onTextChanged: root.runSearch()
+      Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
+          if (root.hits.length) root.hit = (root.hit + (event.key === Qt.Key_Down ? 1 : -1) + root.hits.length) % root.hits.length
+          event.accepted = true
+        } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+          root.choose(root.hits[root.hit]); event.accepted = true
+        } else if (event.key === Qt.Key_Escape) {
+          if (text) text = ""; else root.takeFocus()
+          event.accepted = true
+        }
+      }
+    }
     Label {
-      anchors { left: brand.right; leftMargin: root.pad; right: actions.left; rightMargin: root.pad; verticalCenter: parent.verticalCenter }
+      anchors { left: searchField.right; leftMargin: root.pad; right: actions.left; rightMargin: root.pad; verticalCenter: parent.verticalCenter }
       text: root.message || root.syncText
       color: root.message || (root.view.sync && root.view.sync.s === "err" && !root.busy) ? root.alertColor : root.dim
       font.pixelSize: Style.font.bodySmall
@@ -581,6 +677,114 @@ BorderSurface {
               column.follow = true
               root.edit({ op: "add_task", project: root.current, title: text, col: column.modelData.key })
               text = ""
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------- search results ----------
+  BorderSurface {
+    id: searchResults
+    visible: searchField.activeFocus && searchField.text.trim() !== ""
+    x: header.x + searchField.x
+    y: header.y + searchField.y + searchField.height + Style.spacing.sm
+    width: Math.min(Math.max(searchField.width, Style.space(520)), root.width - x - root.pad)
+    height: Math.min(resultColumn.implicitHeight, root.height - y - root.pad)
+    color: root.bg
+    borderSpec: root.borderSpec
+    radius: Style.cornerRadius
+    MouseArea { anchors.fill: parent; onWheel: function(w) { w.accepted = false } }
+
+    Flickable {
+      id: resultScroll
+      anchors.fill: parent
+      contentHeight: resultColumn.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      QQC.ScrollBar.vertical: QQC.ScrollBar { policy: resultScroll.contentHeight > resultScroll.height ? QQC.ScrollBar.AsNeeded : QQC.ScrollBar.AlwaysOff }
+      Column {
+        id: resultColumn
+        width: resultScroll.width
+        padding: Style.spacing.sm
+        Label {
+          visible: root.hits.length === 0
+          padding: Style.spacing.xl
+          text: "Nothing matches “" + searchField.text.trim() + "”"
+          color: root.dim
+        }
+        Repeater {
+          model: root.hits
+          Column {
+            id: result
+            required property var modelData
+            required property int index
+            readonly property bool current: index === root.hit
+            width: resultColumn.width - resultColumn.padding * 2
+            onCurrentChanged: if (current) {
+              if (y < resultScroll.contentY) resultScroll.contentY = y
+              else if (y + height > resultScroll.contentY + resultScroll.height) resultScroll.contentY = y + height - resultScroll.height
+            }
+            Label {
+              visible: result.modelData.first
+              leftPadding: Style.spacing.lg
+              topPadding: Style.spacing.lg
+              bottomPadding: Style.spacing.sm
+              text: (result.modelData.kind === "project" ? "PROJECTS" : "TASKS") + "  ·  " + result.modelData.count
+              color: root.dim
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+            }
+            Rectangle {
+              width: parent.width
+              height: resultBody.implicitHeight + Style.spacing.lg * 2
+              radius: Style.cornerRadius
+              color: result.current ? Style.selectedFillFor(root.fg, Commons.Color.accent) : resultMouse.containsMouse ? root.wash : "transparent"
+              MouseArea {
+                id: resultMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onEntered: root.hit = result.index
+                onClicked: root.choose(result.modelData)
+              }
+              Column {
+                id: resultBody
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: Style.spacing.lg; rightMargin: Style.spacing.lg }
+                spacing: Style.spacing.xs
+                Item {
+                  width: parent.width
+                  height: resultTitle.implicitHeight
+                  Label {
+                    id: resultTitle
+                    anchors { left: parent.left; right: resultMeta.left; rightMargin: Style.spacing.lg }
+                    textFormat: Text.StyledText
+                    text: result.modelData.title
+                    elide: Text.ElideRight
+                  }
+                  Label {
+                    id: resultMeta
+                    anchors { right: parent.right; baseline: resultTitle.baseline }
+                    width: Math.min(implicitWidth, parent.width * 0.55)
+                    text: result.modelData.meta
+                    color: result.modelData.done ? Commons.Color.accent : root.dim
+                    font.pixelSize: Style.font.bodySmall
+                    elide: Text.ElideLeft
+                  }
+                }
+                Label {
+                  visible: result.modelData.why !== ""
+                  width: parent.width
+                  textFormat: Text.StyledText
+                  text: result.modelData.why
+                  color: root.dim
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 2
+                  elide: Text.ElideRight
+                }
+              }
             }
           }
         }

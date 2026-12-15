@@ -244,7 +244,12 @@ def write_view(board, cfg):
         "late": sum(bool(t["due"] and t["due"] < today) for t in open_tasks),
         "alerts": [{"id": t["id"], "project": t["project"], "title": t["title"],
                     "projectName": names.get(t["project"], "")} for t in alerts],
-        "tasks": {c: [row(t) for t in board.column(cur, c)] for c in COLS}})
+        "tasks": {c: [row(t) for t in board.column(cur, c)] for c in COLS},
+        # Every task in every project, for the search box.
+        "search": {"projects": [{"id": p["id"], "name": p["name"], "desc": text(p.get("desc"))} for p in plist],
+                   "tasks": [{**row(t), "projectName": names.get(t["project"], ""),
+                              "fileNames": [text(f.get("name")) for f in t["files"] if isinstance(f, dict)]}
+                             for p in plist for c in COLS for t in board.column(p["id"], c)]}})
 
 
 # ---------- edits ----------
